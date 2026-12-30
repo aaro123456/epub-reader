@@ -338,9 +338,7 @@ async function go(s, target = {}) {
   let p = 0;
   if (target.end) p = pages - 1;
   else if (target.frag) {
-    const q = CSS.escape(target.frag);
-    const el = shadow.querySelector(`[id="${q}"], a[name="${q}"]`);
-    if (el) p = pageAt(el.getClientRects()[0] || el.getBoundingClientRect());
+    p = pageOfId(target.frag);
   } else if (target.c) p = pageOf(target.c);
   showPage(p);
   anchor = target.c || firstOn(page);
@@ -419,25 +417,42 @@ function relayout() {
   save();
 }
 
-function currentToc() {
-  let here = null;
-  for (const t of epub.toc) if (t.s <= section && (!here || t.s > here.s)) here = t;
-  return here;
+// How far into the whole book page p of the open section is, measured in the sizes of the sections.
+const sizeBefore = s => epub.sizes.slice(0, s).reduce((a, b) => a + b, 0);
+const position = p => sizeBefore(section) + p / pages * epub.sizes[section];
+
+function pageOfId(id) {
+  const q = CSS.escape(id);
+  const el = id && shadow.querySelector(`[id="${q}"], a[name="${q}"]`);
+  return el ? clamp(pageAt(el.getClientRects()[0] || el.getBoundingClientRect()), 0, pages - 1) : 0;
+}
+
+// The chapter being read (from the contents list) and how much of it is read, counting the page on screen.
+// A chapter can be part of a section or span several.
+function chapterNow() {
+  const at = position(page);
+  let here = null, start = sizeBefore(section), end = start + epub.sizes[section];
+  const starts = epub.toc.map(t => (t.s === section ? position(pageOfId(t.frag)) : sizeBefore(t.s)));
+  epub.toc.forEach((t, i) => {
+    if (t.s <= section && starts[i] <= at && (!here || starts[i] >= start)) { here = t; start = starts[i]; }
+  });
+  if (here) end = Math.min(sizeBefore(epub.spine.length), ...starts.filter(x => x > at));
+  return { here, read: clamp((at - start + epub.sizes[section] / pages) / (end - start), 0, 1) };
 }
 
 async function save() {
   if (!ready || !book) return;
   const last = section === epub.spine.length - 1;
-  const total = epub.sizes.reduce((a, b) => a + b, 0);
-  const before = epub.sizes.slice(0, section).reduce((a, b) => a + b, 0);
-  const here = currentToc();
+  const { here, read } = chapterNow();
   Object.assign(book, {
     pos: { s: section, c: anchor },
-    progress: last && page === pages - 1 ? 1 : (before + page / pages * epub.sizes[section]) / total,
+    progress: last && page === pages - 1 ? 1 : position(page) / sizeBefore(epub.spine.length),
     chapter: here ? here.label : '',
     lastRead: Date.now(),
   });
   $('where').textContent = `${Math.floor(book.progress * 100)}%${book.chapter ? ' · ' + book.chapter : ''}`;
+  $('chapter-fill').style.width = read * 100 + '%';
+  $('chapter-bar').setAttribute('aria-valuenow', Math.round(read * 100));
   $('jump-back').hidden = !jumps.length;
   const record = book;
   await db('readwrite', b => b.put(record));
@@ -551,7 +566,7 @@ function closePanels() { $('shade').hidden = $('settings').hidden = $('toc').hid
 $('shade').onclick = closePanels;
 $('show-settings').onclick = () => { $('shade').hidden = $('settings').hidden = false; };
 $('show-toc').onclick = () => {
-  const here = currentToc();
+  const { here } = chapterNow();
   const list = epub.toc.length ? epub.toc : epub.spine.map((p, s) => ({ label: `Section ${s + 1}`, s, frag: '', depth: 0 }));
   $('toc').replaceChildren(...list.map(t => {
     const b = make('button', { textContent: t.label, className: t === here ? 'here' : '', onclick: () => { closePanels(); jumpTo(t.s, t.frag); } });

@@ -44,6 +44,8 @@ button:disabled { opacity:.25; }
 #close { white-space:nowrap; }
 .immersed .bar { opacity:0; visibility:hidden; }
 #jump-back { position:absolute; left:50%; transform:translateX(-50%); bottom:calc(env(safe-area-inset-bottom) + 58px); white-space:nowrap; background:var(--fg); color:var(--bg); border-radius:22px; padding:0 18px; font-size:14px; }
+#chapter-bar { position:absolute; left:0; right:0; bottom:env(safe-area-inset-bottom); height:3px; background:var(--line); pointer-events:none; }
+#chapter-fill { height:100%; width:0; background:var(--accent); }
 #shade { position:absolute; inset:0; background:#0006; }
 .panel { position:absolute; left:0; right:0; bottom:0; max-width:680px; margin:auto; background:var(--bg); padding:12px 16px calc(env(safe-area-inset-bottom) + 16px); border-top:1px solid var(--line); }
 #toc { max-height:80%; overflow-y:auto; }
