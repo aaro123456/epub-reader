@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Books">
+<meta name="theme-color" content="#faf9f6">
+<title>Books</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="library">
+  <header>
+    <h1>Books</h1>
+    <label class="add">Add book<input id="file" type="file" multiple></label>
+  </header>
+  <p id="msg" role="status"></p>
+  <ul id="books"></ul>
+  <p id="empty" hidden>No books yet. Download an EPUB to your phone, then tap “Add book” and pick it.</p>
+</main>
+
+<section id="reader" hidden>
+  <div id="scroller" tabindex="-1">
+    <div id="page"></div>
+  </div>
+  <div class="bar top">
+    <button id="close" aria-label="Back to library">‹ Books</button>
+    <span id="title"></span>
+    <button id="show-settings" aria-label="Text settings">Aa</button>
+    <button id="show-toc" aria-label="Contents">☰</button>
+  </div>
+  <p id="hint" hidden>Tap the right side for the next page, the left side to go back, and the middle for the menu.</p>
+  <button id="jump-back" hidden>↩ Back to where I was</button>
+  <div class="bar bottom">
+    <button id="prev" aria-label="Previous chapter">‹</button>
+    <span id="where"></span>
+    <button id="next" aria-label="Next chapter">›</button>
+  </div>
+  <div id="shade" hidden></div>
+  <div id="settings" class="panel" hidden>
+    <div class="row"><button id="smaller" aria-label="Smaller text">A−</button><span id="size"></span><button id="larger" aria-label="Larger text">A+</button></div>
+    <div class="row" id="themes">
+      <button data-theme="auto">Auto</button><button data-theme="light">Light</button><button data-theme="sepia">Sepia</button><button data-theme="dark">Dark</button>
+    </div>
+  </div>
+  <nav id="toc" class="panel" aria-label="Contents" hidden></nav>
+</section>
+<script src="jszip.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
