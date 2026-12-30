@@ -144,6 +144,7 @@ async function showLibrary() {
   const books = await db('readonly', b => b.getAll());
   books.sort((a, b) => (b.lastRead || b.added) - (a.lastRead || a.added));
   $('empty').hidden = books.length > 0;
+  $('export').hidden = !books.length;
   $('books').replaceChildren(...books.map(b => {
     const status = !b.lastRead ? 'Not started' : b.progress >= 0.995 ? 'Finished' : `${Math.floor(b.progress * 100)}%${b.chapter ? ' · ' + b.chapter : ''}`;
     const info = make('span', { className: 'info' }, make('b', { textContent: b.title }));
@@ -161,7 +162,18 @@ async function showLibrary() {
   }));
 }
 
-$('file').onchange = async e => {
+async function addBook(data) {
+  const hash = await crypto.subtle.digest('SHA-256', data);
+  const id = [...new Uint8Array(hash)].map(x => x.toString(16).padStart(2, '0')).join('');
+  if (await db('readonly', b => b.get(id))) return { id, added: false };
+  const epub = await parseEpub(data);
+  const cover = epub.coverPath ? await makeCover(epub) : '';
+  const meta = { id, title: epub.title, author: epub.author, cover, added: Date.now(), lastRead: 0, progress: 0, chapter: '', pos: null };
+  await db('readwrite', (bs, fs) => { bs.put(meta); fs.put(data, id); });
+  return { id, added: true };
+}
+
+async function pickFiles(e) {
   const files = [...e.target.files];
   const notes = [];
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
@@ -169,13 +181,9 @@ $('file').onchange = async e => {
     $('msg').textContent = `Adding ${f.name}…`;
     try {
       const data = await f.arrayBuffer();
-      const hash = await crypto.subtle.digest('SHA-256', data);
-      const id = [...new Uint8Array(hash)].map(x => x.toString(16).padStart(2, '0')).join('');
-      if (await db('readonly', b => b.get(id))) { notes.push(`${f.name}: already in your library`); continue; }
-      const epub = await parseEpub(data);
-      const cover = epub.coverPath ? await makeCover(epub) : '';
-      const meta = { id, title: epub.title, author: epub.author, cover, added: Date.now(), lastRead: 0, progress: 0, chapter: '', pos: null };
-      await db('readwrite', (bs, fs) => { bs.put(meta); fs.put(data, id); });
+      const zip = /\.epub$/i.test(f.name) ? null : await JSZip.loadAsync(data).catch(() => null);
+      if (zip && zip.file('library.json')) notes.push(await importLibrary(zip));
+      else if (!(await addBook(data)).added) notes.push(`${f.name}: already in your library`);
     } catch (err) {
       notes.push(`${f.name}: ${err.name === 'QuotaExceededError' ? 'not enough storage space' : err.message}`);
     }
@@ -183,7 +191,81 @@ $('file').onchange = async e => {
   e.target.value = '';
   $('msg').textContent = notes.join('\n');
   showLibrary();
+}
+$('file').onchange = $('import').onchange = pickFiles;
+
+/* ---------- moving the library between devices: a zip of the epubs plus library.json ---------- */
+
+$('export').onclick = async () => {
+  $('export').disabled = true;
+  $('msg').textContent = 'Preparing the export…';
+  try {
+    const zip = new JSZip();
+    const books = await db('readonly', b => b.getAll());
+    for (const b of books) zip.file(`books/${b.id}.epub`, await db('readonly', (bs, fs) => fs.get(b.id)));
+    zip.file('library.json', JSON.stringify({
+      version: 1, settings: { size: settings.size, theme: settings.theme },
+      books: books.map(({ id, title, added, lastRead, progress, chapter, pos }) => ({ id, title, added, lastRead, progress, chapter, pos })),
+    }));
+    const blob = await zip.generateAsync({ type: 'blob' }); // epubs are already compressed
+    const d = new Date();
+    const day = [d.getFullYear(), d.getMonth() + 1, d.getDate()].map(n => String(n).padStart(2, '0')).join('-');
+    const file = new File([blob], `books-${day}.zip`, { type: 'application/zip' });
+    if (matchMedia('(pointer: coarse)').matches && navigator.canShare && navigator.canShare({ files: [file] })) {
+      // The share sheet only opens straight from a tap, so it needs a second one once the file is ready.
+      const send = make('button', { className: 'link', textContent: 'Save or send the file', onclick: async () => {
+        try { await navigator.share({ files: [file] }); $('msg').textContent = ''; }
+        catch (err) { if (err.name !== 'AbortError') { download(file); $('msg').textContent = `Saved ${file.name} to your downloads.`; } }
+      } });
+      $('msg').replaceChildren('Export ready. ', send);
+    } else {
+      download(file);
+      $('msg').textContent = `Saved ${file.name} to your downloads. On the other device, tap “Import” and pick it.`;
+    }
+  } catch (err) { $('msg').textContent = 'Could not export: ' + err.message; }
+  $('export').disabled = false;
 };
+function download(file) {
+  const url = URL.createObjectURL(file);
+  const a = make('a', { href: url, download: file.name });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+// Adds missing books. For a book that is on both devices, the most recently read place wins.
+async function importLibrary(zip) {
+  let lib;
+  try { lib = JSON.parse(await zip.file('library.json').async('string')); } catch { /* handled below */ }
+  if (!lib || !Array.isArray(lib.books)) throw new Error('this export file is damaged');
+  const wasEmpty = !(await db('readonly', b => b.count()));
+  let added = 0, moved = 0;
+  const failed = [];
+  for (const b of lib.books) {
+    $('msg').textContent = `Importing ${b.title}…`;
+    try {
+      const f = zip.file(`books/${b.id}.epub`);
+      if (!f) throw new Error('missing from the file');
+      const r = await addBook(await f.async('arraybuffer'));
+      const mine = await db('readonly', bs => bs.get(r.id));
+      if (r.added) { added++; if (b.added > 0) mine.added = b.added; }
+      if (b.lastRead > mine.lastRead && b.pos) {
+        Object.assign(mine, { lastRead: +b.lastRead, progress: clamp(+b.progress || 0, 0, 1), chapter: String(b.chapter || ''), pos: { s: +b.pos.s || 0, c: +b.pos.c || 0 } });
+        if (!r.added) moved++;
+      }
+      await db('readwrite', bs => bs.put(mine));
+    } catch (err) { failed.push(`${b.title}: ${err.name === 'QuotaExceededError' ? 'not enough storage space' : err.message}`); }
+  }
+  // Take over text size and theme only on a fresh device, so a phone keeps its own.
+  if (wasEmpty && lib.settings) {
+    if (lib.settings.size >= 13 && lib.settings.size <= 34) settings.size = +lib.settings.size;
+    if (['auto', 'light', 'sepia', 'dark'].includes(lib.settings.theme)) settings.theme = lib.settings.theme;
+    applySettings();
+  }
+  const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  return [`Imported: ${count(added, 'book', 'books')} added, ${count(moved, 'place', 'places')} updated.`, ...failed].join('\n');
+}
 
 /* ---------- reader ---------- */
 
