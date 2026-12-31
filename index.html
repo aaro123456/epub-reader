@@ -18,14 +18,15 @@
   <header>
     <h1>Books</h1>
     <label class="add">Add book<input id="file" type="file" multiple></label>
+    <button id="more" aria-label="More" aria-expanded="false">⋯</button>
+    <div id="menu" hidden>
+      <button id="export" hidden>Export library</button>
+      <label class="add">Import library<input id="import" type="file"></label>
+    </div>
   </header>
   <p id="msg" role="status"></p>
   <ul id="books"></ul>
   <p id="empty" hidden>No books yet. Download an EPUB to your phone, then tap “Add book” and pick it.</p>
-  <footer>
-    <button id="export" class="link" hidden>Export</button>
-    <label class="add link">Import<input id="import" type="file"></label>
-  </footer>
 </main>
 
 <section id="reader" hidden>
@@ -38,7 +39,6 @@
     <button id="show-settings" aria-label="Text settings">Aa</button>
     <button id="show-toc" aria-label="Contents">☰</button>
   </div>
-  <p id="hint" hidden>Tap the right side for the next page, the left side to go back, and the middle for the menu.</p>
   <button id="jump-back" hidden>↩ Back to where I was</button>
   <div class="bar bottom">
     <button id="prev" aria-label="Previous chapter">‹</button>

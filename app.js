@@ -196,6 +196,14 @@ $('file').onchange = $('import').onchange = pickFiles;
 
 /* ---------- moving the library between devices: a zip of the epubs plus library.json ---------- */
 
+function toggleMenu(open) {
+  $('menu').hidden = !open;
+  $('more').setAttribute('aria-expanded', open);
+}
+$('more').onclick = () => toggleMenu($('menu').hidden);
+// A tap anywhere else, or on a menu item, closes the menu.
+document.addEventListener('click', e => { if (!e.target.closest('#more')) toggleMenu(false); });
+
 $('export').onclick = async () => {
   $('export').disabled = true;
   $('msg').textContent = 'Preparing the export…';
@@ -204,7 +212,7 @@ $('export').onclick = async () => {
     const books = await db('readonly', b => b.getAll());
     for (const b of books) zip.file(`books/${b.id}.epub`, await db('readonly', (bs, fs) => fs.get(b.id)));
     zip.file('library.json', JSON.stringify({
-      version: 1, settings: { size: settings.size, theme: settings.theme },
+      version: 1, settings: { size: settings.size },
       books: books.map(({ id, title, added, lastRead, progress, chapter, pos }) => ({ id, title, added, lastRead, progress, chapter, pos })),
     }));
     const blob = await zip.generateAsync({ type: 'blob' }); // epubs are already compressed
@@ -220,7 +228,7 @@ $('export').onclick = async () => {
       $('msg').replaceChildren('Export ready. ', send);
     } else {
       download(file);
-      $('msg').textContent = `Saved ${file.name} to your downloads. On the other device, tap “Import” and pick it.`;
+      $('msg').textContent = `Saved ${file.name} to your downloads. On the other device, tap ⋯, then “Import library”, and pick it.`;
     }
   } catch (err) { $('msg').textContent = 'Could not export: ' + err.message; }
   $('export').disabled = false;
@@ -257,10 +265,10 @@ async function importLibrary(zip) {
       await db('readwrite', bs => bs.put(mine));
     } catch (err) { failed.push(`${b.title}: ${err.name === 'QuotaExceededError' ? 'not enough storage space' : err.message}`); }
   }
-  // Take over text size and theme only on a fresh device, so a phone keeps its own.
+  // Take over the text size only on a fresh device. The theme always stays as it is on this device.
   if (wasEmpty && lib.settings) {
     if (lib.settings.size >= 13 && lib.settings.size <= 34) settings.size = +lib.settings.size;
-    if (['auto', 'light', 'sepia', 'dark'].includes(lib.settings.theme)) settings.theme = lib.settings.theme;
+    saveSettings();
     applySettings();
   }
   const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
@@ -340,7 +348,6 @@ async function openBook(id) {
   $('reader').hidden = false;
   $('reader').classList.add('immersed');
   $('reader').classList.remove('jumped');
-  $('hint').hidden = !!settings.hinted;
   history.pushState({ reader: true }, '');
   const p = book.pos;
   await go(p ? clamp(p.s, 0, epub.spine.length - 1) : 0, p || {});
@@ -582,12 +589,6 @@ shadow.addEventListener('click', e => {
 });
 
 // Tap right = next page, left = previous page, middle = toolbar. Swiping also turns pages.
-function hideHint() {
-  if ($('hint').hidden) return;
-  $('hint').hidden = true;
-  settings.hinted = true;
-  localStorage.setItem('epub-reader', JSON.stringify(settings));
-}
 let touch = null;
 let swiped = false;
 scroller.addEventListener('touchstart', e => {
@@ -600,14 +601,12 @@ scroller.addEventListener('touchend', e => {
   const dy = e.changedTouches[0].clientY - touch.y;
   if (Math.abs(dx) > 40 && Math.abs(dx) > 1.5 * Math.abs(dy) && Date.now() - touch.t < 600) {
     swiped = true;
-    hideHint();
     turnPage(dx < 0 ? 1 : -1);
   }
   touch = null;
 }, { passive: true });
 scroller.addEventListener('click', e => {
   if (swiped || String(getSelection())) { swiped = false; return; }
-  hideHint();
   const x = e.clientX / innerWidth;
   const view = $('reader').classList;
   // While the toolbar or the back button covers part of the text, a tap only puts it away.
@@ -661,12 +660,15 @@ $('show-toc').onclick = () => {
 };
 
 const settings = Object.assign({ size: 17, theme: 'dark' }, JSON.parse(localStorage.getItem('epub-reader') || '{}'));
-// Earlier versions saved the old default, "auto", without it being chosen; move those to dark once.
-if (!settings.darkDefault) {
-  if (settings.theme === 'auto') settings.theme = 'dark';
-  settings.darkDefault = true;
+// Earlier versions could end up light without it being chosen (old default, or an import); move those to dark once.
+if (settings.darkDefault !== 2) {
+  if (settings.theme === 'auto' || settings.theme === 'light') settings.theme = 'dark';
+  settings.darkDefault = 2;
+  localStorage.setItem('epub-reader', JSON.stringify(settings));
 }
 const systemDark = matchMedia('(prefers-color-scheme: dark)');
+// Written only when something was changed here, so an open page can't overwrite newer settings with old ones.
+const saveSettings = () => localStorage.setItem('epub-reader', JSON.stringify(settings));
 function applySettings() {
   const theme = settings.theme === 'auto' ? (systemDark.matches ? 'dark' : 'light') : settings.theme;
   document.documentElement.dataset.theme = theme;
@@ -674,13 +676,12 @@ function applySettings() {
   document.querySelector('meta[name=theme-color]').content = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim();
   $('size').textContent = settings.size;
   for (const b of $('themes').children) b.setAttribute('aria-pressed', b.dataset.theme === settings.theme);
-  localStorage.setItem('epub-reader', JSON.stringify(settings));
   relayout();
 }
-const resize = by => { settings.size = clamp(settings.size + by, 13, 34); applySettings(); };
+const resize = by => { settings.size = clamp(settings.size + by, 13, 34); saveSettings(); applySettings(); };
 $('smaller').onclick = () => resize(-1);
 $('larger').onclick = () => resize(1);
-$('themes').onclick = e => { if (e.target.dataset.theme) { settings.theme = e.target.dataset.theme; applySettings(); } };
+$('themes').onclick = e => { if (e.target.dataset.theme) { settings.theme = e.target.dataset.theme; saveSettings(); applySettings(); } };
 systemDark.addEventListener('change', applySettings);
 
 /* ---------- start ---------- */

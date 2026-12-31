@@ -11,12 +11,16 @@ button, .add { font:inherit; color:inherit; background:none; border:0; min-width
 #library { max-width:640px; margin:auto; padding:calc(env(safe-area-inset-top) + 12px) 16px calc(env(safe-area-inset-bottom) + 24px); }
 #library header { display:flex; align-items:center; justify-content:space-between; }
 h1 { font-size:24px; margin:0; }
-.add { display:inline-flex; align-items:center; color:var(--accent); font-weight:600; position:relative; margin-right:-12px; }
+.add { display:inline-flex; align-items:center; color:var(--accent); font-weight:600; position:relative; }
 .add input { position:absolute; inset:0; width:100%; opacity:0; font-size:0; cursor:pointer; }
 #msg { color:var(--dim); white-space:pre-line; margin:4px 0; }
 #msg:empty { display:none; }
 #empty { color:var(--dim); margin-top:20vh; text-align:center; }
-#library footer { display:flex; justify-content:center; gap:16px; margin-top:24px; }
+#library header { position:relative; }
+#library h1 { flex:1; }
+#more { font-size:22px; margin-right:-12px; }
+#menu { position:absolute; right:0; top:100%; z-index:1; display:flex; flex-direction:column; background:var(--bg); border:1px solid var(--line); border-radius:8px; box-shadow:0 4px 16px #0005; }
+#menu > * { color:var(--fg); font-weight:400; text-align:left; margin:0; padding:0 18px; }
 .link { color:var(--accent); font-weight:600; margin:0; }
 #books { list-style:none; margin:8px 0 0; padding:0; }
 #books li { display:flex; align-items:center; border-bottom:1px solid var(--line); }
@@ -35,7 +39,6 @@ progress::-moz-progress-bar { background:var(--accent); }
 #reader { position:fixed; inset:0; background:var(--bg); }
 #scroller { position:absolute; top:calc(env(safe-area-inset-top) + 10px); bottom:calc(env(safe-area-inset-bottom) + 8px); left:0; right:0; max-width:720px; margin:auto; overflow:hidden; overflow:clip; touch-action:pinch-zoom; cursor:pointer; }
 #page { height:100%; }
-#hint { position:absolute; left:24px; right:24px; bottom:calc(env(safe-area-inset-bottom) + 58px); max-width:420px; margin:auto; padding:14px 18px; border-radius:12px; background:var(--fg); color:var(--bg); text-align:center; pointer-events:none; }
 .immersed:not(.jumped) #jump-back { display:none; }
 .bar { position:absolute; left:0; right:0; display:flex; align-items:center; background:var(--bg); transition:opacity .15s, visibility .15s; }
 .top { top:0; padding-top:env(safe-area-inset-top); border-bottom:1px solid var(--line); }
