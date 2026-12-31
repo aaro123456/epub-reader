@@ -24,6 +24,131 @@ async function db(mode, work) {
   });
 }
 
+// Books are stored in small pieces under the keys [id, 0], [id, 1]…, because phones can fail to read back one huge block.
+const PIECE = 1024 * 1024;
+const pieces = id => IDBKeyRange.bound([id, 0], [id, Infinity]);
+
+async function storePieces(id, blob, onProgress = () => {}) {
+  try {
+    for (let n = 0; n * PIECE < blob.size; n++) {
+      const part = await blob.slice(n * PIECE, (n + 1) * PIECE).arrayBuffer();
+      await db('readwrite', (b, f) => { f.put(part, [id, n]); });
+      onProgress(Math.min(1, (n + 1) * PIECE / blob.size));
+    }
+  } catch (err) {
+    await db('readwrite', (b, f) => { f.delete(pieces(id)); }).catch(() => {});
+    throw err;
+  }
+}
+
+// Something a zip can be read from, a range at a time: a stored book, or a file or blob.
+const storedSource = (id, size) => ({
+  size,
+  async read(from, to) {
+    const first = Math.floor(from / PIECE);
+    const out = new Uint8Array(to - from);
+    if (to <= from) return out;
+    const parts = await db('readonly', (b, f) => f.getAll(IDBKeyRange.bound([id, first], [id, Math.floor((to - 1) / PIECE)])));
+    parts.forEach((p, i) => {
+      const at = (first + i) * PIECE;
+      const a = Math.max(from, at), z = Math.min(to, at + p.byteLength);
+      out.set(new Uint8Array(p, a - at, z - a), a - from);
+    });
+    return out;
+  },
+});
+const blobSource = blob => ({ size: blob.size, read: async (from, to) => new Uint8Array(await blob.slice(from, to).arrayBuffer()) });
+
+// Books saved by earlier versions are one block; split them up. Returns the updated record.
+async function inPieces(meta) {
+  if (meta.bytes) return meta;
+  let old;
+  try { old = await db('readonly', (b, f) => f.get(meta.id)); } catch { /* handled below */ }
+  if (!old) throw new Error('its saved file can’t be read on this device. Add or import the file again to repair it; your place is kept.');
+  await storePieces(meta.id, new Blob([old]));
+  return markStored(meta, old.byteLength);
+}
+async function markStored(meta, bytes) {
+  meta.bytes = bytes;
+  await db('readwrite', (b, f) => { b.put(meta); f.delete(meta.id); });
+  return meta;
+}
+
+/* ---------- zip files, read piece by piece ---------- */
+
+async function openZip(source) {
+  const bad = () => new Error('not a readable zip file');
+  const tail = await source.read(Math.max(0, source.size - 65557), source.size);
+  const tv = new DataView(tail.buffer);
+  let e = tail.length - 22;
+  while (e >= 0 && tv.getUint32(e, true) !== 0x06054b50) e--;
+  if (e < 0) throw bad();
+  const dirSize = tv.getUint32(e + 12, true), dirStart = tv.getUint32(e + 16, true);
+  if (dirStart + dirSize > source.size) throw bad();
+  const dir = await source.read(dirStart, dirStart + dirSize);
+  const v = new DataView(dir.buffer);
+  const files = new Map();
+  for (let p = 0; p + 46 <= dir.length && v.getUint32(p, true) === 0x02014b50;) {
+    const nameLen = v.getUint16(p + 28, true);
+    const name = new TextDecoder().decode(dir.subarray(p + 46, p + 46 + nameLen));
+    const f = { name, method: v.getUint16(p + 10, true), crc: v.getUint32(p + 16, true), packed: v.getUint32(p + 20, true), size: v.getUint32(p + 24, true) };
+    const header = v.getUint32(p + 42, true);
+    f.start = async () => {
+      const h = new DataView((await source.read(header, header + 30)).buffer);
+      if (h.getUint32(0, true) !== 0x04034b50) throw bad();
+      return header + 30 + h.getUint16(26, true) + h.getUint16(28, true);
+    };
+    f.bytes = async () => {
+      const start = await f.start();
+      const raw = await source.read(start, start + f.packed);
+      return f.method === 0 ? raw : inflate(f, raw);
+    };
+    f.text = async () => new TextDecoder().decode(await f.bytes());
+    if (!name.endsWith('/')) files.set(name, f);
+    p += 46 + nameLen + v.getUint16(p + 30, true) + v.getUint16(p + 32, true);
+  }
+  const lower = new Map([...files.keys()].map(k => [k.toLowerCase(), k]));
+  return { files, file: path => files.get(path) || files.get(lower.get(path.toLowerCase())) };
+}
+
+async function inflate(f, raw) {
+  let stream;
+  try { stream = new DecompressionStream('deflate-raw'); } catch { /* older phones */ }
+  if (stream) return new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(stream)).arrayBuffer());
+  const one = await JSZip.loadAsync(makeZip([{ ...f, name: 'x', parts: [raw] }]));
+  return one.file('x').async('uint8array');
+}
+
+const CRC = Uint32Array.from({ length: 256 }, (_, n) => { for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1; return n; });
+function crc32(bytes, crc = 0) {
+  crc = ~crc;
+  for (let i = 0; i < bytes.length; i++) crc = CRC[(crc ^ bytes[i]) & 255] ^ (crc >>> 8);
+  return ~crc >>> 0;
+}
+
+// Each file: { name, parts, crc, size, packed, method }.
+function makeZip(files) {
+  const body = [], dir = [];
+  let at = 0, dirSize = 0;
+  const record = (sig, size, fields) => {
+    const v = new DataView(new ArrayBuffer(size));
+    v.setUint32(0, sig, true);
+    for (const [pos, bytes, val] of fields) bytes === 2 ? v.setUint16(pos, val, true) : v.setUint32(pos, val, true);
+    return v.buffer;
+  };
+  for (const f of files) {
+    const name = new TextEncoder().encode(f.name);
+    // version, flags (utf-8 names), method, time, date, checksum, sizes, name length
+    const common = o => [[o, 2, 20], [o + 2, 2, 0x800], [o + 4, 2, f.method], [o + 6, 2, 0], [o + 8, 2, 0x21], [o + 10, 4, f.crc], [o + 14, 4, f.packed], [o + 18, 4, f.size], [o + 22, 2, name.length]];
+    body.push(record(0x04034b50, 30, common(4)), name, ...f.parts);
+    dir.push(record(0x02014b50, 46, [[4, 2, 20], ...common(6), [42, 4, at]]), name);
+    at += 30 + name.length + f.packed;
+    dirSize += 46 + name.length;
+  }
+  if (at + dirSize > 0xffffffff) throw new Error('the library is over 4 GB, which is too big for one file');
+  return new Blob([...body, ...dir, record(0x06054b50, 22, [[8, 2, files.length], [10, 2, files.length], [12, 4, dirSize], [16, 4, at]])], { type: 'application/zip' });
+}
+
 /* ---------- epub parsing ---------- */
 
 const tags = (node, name) => [...node.getElementsByTagNameNS('*', name)];
@@ -39,12 +164,11 @@ function resolve(base, href) {
   } catch { return null; }
 }
 
-async function parseEpub(data) {
+async function parseEpub(source) {
   let zip;
-  try { zip = await JSZip.loadAsync(data); } catch { throw new Error('this is not an EPUB file'); }
-  const lower = new Map(Object.keys(zip.files).map(k => [k.toLowerCase(), k]));
-  const entry = path => zip.file(path) || zip.file(lower.get(path.toLowerCase()) || '\0');
-  const read = async path => { const f = entry(path); return f ? f.async('string') : null; };
+  try { zip = await openZip(source); } catch { throw new Error('this is not an EPUB file'); }
+  const entry = zip.file;
+  const read = async path => { const f = entry(path); return f ? f.text() : null; };
 
   const container = await read('META-INF/container.xml');
   if (!container) throw new Error('this is not an EPUB file');
@@ -77,7 +201,7 @@ async function parseEpub(data) {
   const cover = all.find(i => i.props.includes('cover-image')) || (coverMeta && items.get(coverMeta.getAttribute('content')));
 
   // Section sizes, so overall progress reflects the amount of text rather than the number of files.
-  const sizes = spine.map(p => { const d = entry(p)._data; return (d && d.uncompressedSize) || 1; });
+  const sizes = spine.map(p => { return entry(p).size || 1; });
 
   const spineIndex = new Map(spine.map((p, i) => [p.toLowerCase(), i]));
   const find = path => spineIndex.get(path.toLowerCase());
@@ -128,7 +252,7 @@ function parseChapter(source) {
 async function makeCover(epub) {
   try {
     const type = /\.svg$/i.test(epub.coverPath) ? 'image/svg+xml' : '';
-    const url = URL.createObjectURL(new Blob([await epub.entry(epub.coverPath).async('arraybuffer')], { type }));
+    const url = URL.createObjectURL(new Blob([await epub.entry(epub.coverPath).bytes()], { type }));
     const img = make('img', { src: url });
     await img.decode();
     const c = make('canvas', { width: 160, height: Math.round(160 * img.naturalHeight / img.naturalWidth) });
@@ -154,7 +278,7 @@ async function showLibrary() {
       b.cover ? make('img', { className: 'cover', src: b.cover, alt: '' }) : make('span', { className: 'cover' }), info);
     const remove = make('button', { className: 'remove', textContent: '×', onclick: async () => {
       if (!confirm(`Remove “${b.title}” and your place in it?`)) return;
-      await db('readwrite', (bs, fs) => { bs.delete(b.id); fs.delete(b.id); });
+      await db('readwrite', (bs, fs) => { bs.delete(b.id); fs.delete(b.id); fs.delete(pieces(b.id)); });
       showLibrary();
     } });
     remove.setAttribute('aria-label', 'Remove ' + b.title);
@@ -162,15 +286,26 @@ async function showLibrary() {
   }));
 }
 
-async function addBook(data) {
-  const hash = await crypto.subtle.digest('SHA-256', data);
-  const id = [...new Uint8Array(hash)].map(x => x.toString(16).padStart(2, '0')).join('');
-  if (await db('readonly', b => b.get(id))) return { id, added: false };
-  const epub = await parseEpub(data);
+// Returns the library record, and whether the book was new or its unreadable copy was replaced.
+async function addBook(blob, id) {
+  if (!id) {
+    const hash = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+    id = [...new Uint8Array(hash)].map(x => x.toString(16).padStart(2, '0')).join('');
+  }
+  const mine = await db('readonly', b => b.get(id));
+  if (mine && mine.bytes) return { meta: mine };
+  const epub = await parseEpub(blobSource(blob));
+  const label = $('msg').textContent;
+  const save = () => storePieces(id, blob, done => { if (blob.size > 5e6) $('msg').textContent = `${label} ${Math.round(done * 100)}%`; });
+  if (mine) {
+    await save();
+    return { meta: await markStored(mine, blob.size), repaired: true };
+  }
   const cover = epub.coverPath ? await makeCover(epub) : '';
-  const meta = { id, title: epub.title, author: epub.author, cover, added: Date.now(), lastRead: 0, progress: 0, chapter: '', pos: null };
-  await db('readwrite', (bs, fs) => { bs.put(meta); fs.put(data, id); });
-  return { id, added: true };
+  await save();
+  const meta = { id, title: epub.title, author: epub.author, cover, added: Date.now(), lastRead: 0, progress: 0, chapter: '', pos: null, bytes: blob.size };
+  await db('readwrite', b => b.put(meta));
+  return { meta, added: true };
 }
 
 async function pickFiles(e) {
@@ -180,10 +315,12 @@ async function pickFiles(e) {
   for (const f of files) {
     $('msg').textContent = `Adding ${f.name}…`;
     try {
-      const data = await f.arrayBuffer();
-      const zip = /\.epub$/i.test(f.name) ? null : await JSZip.loadAsync(data).catch(() => null);
-      if (zip && zip.file('library.json')) notes.push(await importLibrary(zip));
-      else if (!(await addBook(data)).added) notes.push(`${f.name}: already in your library`);
+      const zip = await openZip(blobSource(f)).catch(() => null);
+      if (zip && zip.files.has('library.json')) notes.push(await importLibrary(zip, f));
+      else {
+        const r = await addBook(f);
+        if (!r.added) notes.push(`${f.name}: ${r.repaired ? 'repaired' : 'already in your library'}`);
+      }
     } catch (err) {
       notes.push(`${f.name}: ${err.name === 'QuotaExceededError' ? 'not enough storage space' : err.message}`);
     }
@@ -208,14 +345,26 @@ $('export').onclick = async () => {
   $('export').disabled = true;
   $('msg').textContent = 'Preparing the export…';
   try {
-    const zip = new JSZip();
     const books = await db('readonly', b => b.getAll());
-    for (const b of books) zip.file(`books/${b.id}.epub`, await db('readonly', (bs, fs) => fs.get(b.id)));
-    zip.file('library.json', JSON.stringify({
+    const files = [];
+    for (let b of books) {
+      b = await inPieces(b);
+      const source = storedSource(b.id, b.bytes);
+      const parts = [];
+      let crc = 0;
+      for (let at = 0; at < b.bytes; at += PIECE) {
+        const part = await source.read(at, Math.min(at + PIECE, b.bytes));
+        crc = crc32(part, crc);
+        parts.push(new Blob([part]));
+      }
+      files.push({ name: `books/${b.id}.epub`, parts, crc, size: b.bytes, packed: b.bytes, method: 0 });
+    }
+    const list = new TextEncoder().encode(JSON.stringify({
       version: 1, settings: { size: settings.size },
       books: books.map(({ id, title, added, lastRead, progress, chapter, pos }) => ({ id, title, added, lastRead, progress, chapter, pos })),
     }));
-    const blob = await zip.generateAsync({ type: 'blob' }); // epubs are already compressed
+    files.push({ name: 'library.json', parts: [list], crc: crc32(list), size: list.length, packed: list.length, method: 0 });
+    const blob = makeZip(files);
     const d = new Date();
     const day = [d.getFullYear(), d.getMonth() + 1, d.getDate()].map(n => String(n).padStart(2, '0')).join('-');
     const file = new File([blob], `books-${day}.zip`, { type: 'application/zip' });
@@ -243,20 +392,22 @@ function download(file) {
 }
 
 // Adds missing books. For a book that is on both devices, the most recently read place wins.
-async function importLibrary(zip) {
+async function importLibrary(zip, file) {
   let lib;
-  try { lib = JSON.parse(await zip.file('library.json').async('string')); } catch { /* handled below */ }
+  try { lib = JSON.parse(await zip.file('library.json').text()); } catch { /* handled below */ }
   if (!lib || !Array.isArray(lib.books)) throw new Error('this export file is damaged');
   const wasEmpty = !(await db('readonly', b => b.count()));
-  let added = 0, moved = 0;
+  let added = 0, moved = 0, repaired = 0;
   const failed = [];
   for (const b of lib.books) {
     $('msg').textContent = `Importing ${b.title}…`;
     try {
       const f = zip.file(`books/${b.id}.epub`);
-      if (!f) throw new Error('missing from the file');
-      const r = await addBook(await f.async('arraybuffer'));
-      const mine = await db('readonly', bs => bs.get(r.id));
+      if (!f || !/^[0-9a-f]{64}$/.test(b.id)) throw new Error('missing from the file');
+      const start = await f.start();
+      const r = await addBook(f.method === 0 ? file.slice(start, start + f.size) : new Blob([await f.bytes()]), b.id);
+      const mine = r.meta;
+      if (r.repaired) repaired++;
       if (r.added) { added++; if (b.added > 0) mine.added = b.added; }
       if (b.lastRead > mine.lastRead && b.pos) {
         Object.assign(mine, { lastRead: +b.lastRead, progress: clamp(+b.progress || 0, 0, 1), chapter: String(b.chapter || ''), pos: { s: +b.pos.s || 0, c: +b.pos.c || 0 } });
@@ -272,7 +423,7 @@ async function importLibrary(zip) {
     applySettings();
   }
   const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
-  return [`Imported: ${count(added, 'book', 'books')} added, ${count(moved, 'place', 'places')} updated.`, ...failed].join('\n');
+  return [`Imported: ${count(added, 'book', 'books')} added, ${count(moved, 'place', 'places')} updated${repaired ? `, ${count(repaired, 'book', 'books')} repaired` : ''}.`, ...failed].join('\n');
 }
 
 /* ---------- reader ---------- */
@@ -338,8 +489,8 @@ async function inlineImports(css, path, depth = 0) {
 
 async function openBook(id) {
   try {
-    const [meta, data] = await Promise.all([db('readonly', b => b.get(id)), db('readonly', (b, f) => f.get(id))]);
-    epub = await parseEpub(data);
+    const meta = await inPieces(await db('readonly', b => b.get(id)));
+    epub = await parseEpub(storedSource(id, meta.bytes));
     book = meta;
   } catch (err) { $('msg').textContent = 'Could not open the book: ' + err.message; return; }
   jumps = [];
@@ -397,7 +548,7 @@ async function go(s, target = {}) {
     const r = resolve(path, n.getAttribute(attr));
     const file = r && epub.entry(r.path);
     if (!file) { n.removeAttribute(attr); continue; }
-    const url = URL.createObjectURL(new Blob([await file.async('arraybuffer')], { type: /\.svg$/i.test(r.path) ? 'image/svg+xml' : '' }));
+    const url = URL.createObjectURL(new Blob([await file.bytes()], { type: /\.svg$/i.test(r.path) ? 'image/svg+xml' : '' }));
     made.push(url);
     n.setAttribute(attr, url);
   }

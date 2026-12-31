@@ -1,5 +1,5 @@
 // Keeps the app itself available offline. Bump the version when any app file changes.
-const CACHE = 'epub-reader-v8';
+const CACHE = 'epub-reader-v9';
 const FILES = ['./', 'app.js', 'style.css', 'jszip.min.js', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', e => e.waitUntil(
