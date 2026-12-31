@@ -660,7 +660,12 @@ $('show-toc').onclick = () => {
   if (h) h.scrollIntoView({ block: 'center' });
 };
 
-const settings = Object.assign({ size: 17, theme: 'auto' }, JSON.parse(localStorage.getItem('epub-reader') || '{}'));
+const settings = Object.assign({ size: 17, theme: 'dark' }, JSON.parse(localStorage.getItem('epub-reader') || '{}'));
+// Earlier versions saved the old default, "auto", without it being chosen; move those to dark once.
+if (!settings.darkDefault) {
+  if (settings.theme === 'auto') settings.theme = 'dark';
+  settings.darkDefault = true;
+}
 const systemDark = matchMedia('(prefers-color-scheme: dark)');
 function applySettings() {
   const theme = settings.theme === 'auto' ? (systemDark.matches ? 'dark' : 'light') : settings.theme;
